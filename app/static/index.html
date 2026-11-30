@@ -191,14 +191,15 @@ function renderPods(pods) {
     pods.map(p => `<tr><td>${esc(p.name)}</td><td title="${esc(p.uid)}">${esc(p.uid.slice(0,12))}…</td>
       <td>${p.container_ready ? '✅ true' : '❌ false'}</td><td>${pill(p.gate)}</td>
       <td>${p.current_round_id ?? '—'}</td>
-      <td>${p.dependencies.map(d=>esc(d.name)).join(', ')}<br><span class="muted">${p.timeout_seconds}s</span></td>
+      <td>${p.dependencies.map(d=>`${esc(d.name)}<span class="muted">[${esc((d.owners||[]).join('+'))}]</span>`).join('<br>') || '—'}<br><span class="muted">${p.timeout_seconds}s</span></td>
       <td>${p.history.map(h=>esc(h.uid.slice(0,8))).join('<br>') || '—'}</td></tr>`).join('');
 }
 function renderRounds(rounds) {
-  $('rounds-table').innerHTML = `<tr><th>轮</th><th>Pod</th><th>UID</th><th>通过</th><th>生效</th><th>依赖结果</th><th>耗时ms</th><th>备注</th></tr>` +
+  $('rounds-table').innerHTML = `<tr><th>轮</th><th>Pod</th><th>UID</th><th>通过</th><th>生效</th><th>启动清单</th><th>依赖结果</th><th>耗时ms</th><th>备注</th></tr>` +
     rounds.slice().reverse().map(r => `<tr><td>${r.id}</td><td>${esc(r.pod_name)}</td>
       <td title="${esc(r.pod_uid)}">${esc(r.pod_uid.slice(0,8))}</td>
-      <td>${r.passed ? '✅' : '❌'}</td><td>${r.applied ? '是' : '<b>否（旧轮）</b>'}</td>
+      <td>${r.passed ? '✅' : '❌'}</td><td>${r.applied ? '是' : '<b>否（未回写）</b>'}</td>
+      <td class="muted">${(r.dep_snapshot||[]).map(d=>`${esc(d.name)}[${esc((d.owners||[]).join('+'))}]`).join('<br>') || '—'}</td>
       <td>${r.dep_results.map(d=>`${esc(d.name)}:${pill(d.state)}(${d.elapsed_ms}ms${d.http_status?','+d.http_status:''})`).join('<br>')}</td>
       <td>${r.duration_ms}</td><td class="muted">${esc(r.note||'')}</td></tr>`).join('');
 }

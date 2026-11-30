@@ -9,7 +9,7 @@ import uuid
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def now_ts() -> float:
@@ -54,7 +54,61 @@ class DepSpec(BaseModel):
 
     def key(self) -> str:
         """同一端点（方法+URL）的归并键。"""
-        return f"{self.method.upper()} {self.resolved_url()}"
+        return f"{self.method.upper()} {self.normalized_url()}"
+
+    def normalized_url(self) -> str:
+        url = self.resolved_url()
+        if url.startswith(("http://", "https://")):
+            return url
+        return url if url.startswith("/") else "/" + url
+
+    def canonical(self) -> dict:
+        """用于「同名依赖配置是否相同」比较的规范化配置。"""
+        return {
+            "url": self.normalized_url(),
+            "method": self.method.upper(),
+            "expect_status": self.expect_status,
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+
+class EffectiveDep:
+    """合并后的一个生效依赖：配置 + 共同管理它的管理器集合。"""
+
+    def __init__(self, name: str, spec: DepSpec, owners: list[str]):
+        self.name = name
+        self.spec = spec
+        self.owners = owners
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "config": self.spec.model_dump(),
+            "owners": list(self.owners),
+        }
+
+
+def build_effective(declarations: dict[str, dict[str, DepSpec]]) -> list[EffectiveDep]:
+    """按名称合并各管理器声明；共同管理的同名依赖配置由 reconcile 保证一致。"""
+    names = sorted({n for deps in declarations.values() for n in deps})
+    effective: list[EffectiveDep] = []
+    for name in names:
+        owners: list[str] = []
+        specs: dict[str, DepSpec] = {}
+        for manager, deps in declarations.items():
+            dep = deps.get(name)
+            if dep is not None:
+                owners.append(manager)
+                specs[manager] = dep
+        # 共享同名依赖的 canonical 配置由 reconcile 保证一致；按管理器名取首份即可
+        spec = specs[sorted(specs)[0]]
+        effective.append(EffectiveDep(name, spec, sorted(owners)))
+    return effective
+
+
+def effective_signature(effective: list[EffectiveDep]) -> dict[str, dict]:
+    """只看「名称 -> 配置」；归属变化不影响该签名。"""
+    return {e.name: e.spec.canonical() for e in effective}
 
 
 # --------------------------------------------------------------------------- #
@@ -75,8 +129,33 @@ class Pod:
         self.updated_at = now_ts()
         # 历史 UID 档案（同名替换产生）
         self.history: list[dict] = []
+        # 管理器 -> {依赖名: DepSpec}；名称唯一在提交时校验
+        self.declarations: dict[str, dict[str, DepSpec]] = {}
+        if dependencies:
+            # 既有 Pod 登记写入的依赖项归 manual 管理器
+            self.declarations["manual"] = {d.name: d for d in dependencies}
+        # 生效配置（名称->配置）每变化一次加一；轮次在启动时记录该值。
+        # 轮次结束时 epoch 不同就说明期间变过（哪怕改回原清单），不得回写 gate。
+        self.declaration_epoch = 0
+
+    # -------------------------------------------------------------- #
+    def effective(self) -> list[EffectiveDep]:
+        return build_effective(self.declarations)
+
+    def effective_signature(self) -> dict[str, dict]:
+        return effective_signature(self.effective())
+
+    def effective_deps(self) -> list[DepSpec]:
+        return [e.spec for e in self.effective()]
+
+    def effective_snapshot(self) -> list[dict]:
+        return [
+            {"name": e.name, "config": e.spec.canonical(), "owners": e.owners}
+            for e in self.effective()
+        ]
 
     def to_dict(self) -> dict:
+        effective = [e.to_dict() for e in self.effective()]
         return {
             "name": self.name,
             "uid": self.uid,
@@ -84,7 +163,12 @@ class Pod:
             "gate": self.gate.value,
             "current_round_id": self.current_round_id,
             "timeout_seconds": self.timeout_seconds,
-            "dependencies": [d.model_dump() for d in self.dependencies],
+            "dependencies": effective,
+            "effective": effective,
+            "managers": {
+                m: {"dependencies": [d.model_dump() for d in deps.values()]}
+                for m, deps in sorted(self.declarations.items())
+            },
             "registered_at": self.registered_at,
             "updated_at": self.updated_at,
             "history": self.history,
@@ -108,21 +192,33 @@ class DepResult:
 
 
 class Round:
-    """一轮探测的不可变档案。"""
+    """一轮探测的不可变档案。
+
+    dep_snapshot 与 declaration_signature 在轮次启动时冻结：之后任何清单变更
+    都不会改写这轮档案，也不会让这轮结果回写 gate（见 gate_applied）。
+    """
 
     def __init__(self, round_id: int, pod_name: str, pod_uid: str,
-                 timeout_seconds: float):
+                 timeout_seconds: float,
+                 dep_snapshot: Optional[list[dict]] = None,
+                 declaration_signature: Optional[dict] = None,
+                 declaration_epoch: int = 0):
         self.id = round_id
         self.pod_name = pod_name
         self.pod_uid = pod_uid
         self.timeout_seconds = timeout_seconds
         self.started_at = now_ts()
         self.deadline = self.started_at + timeout_seconds
+        self.dep_snapshot: list[dict] = dep_snapshot or []
+        self.declaration_signature: dict = declaration_signature or {}
+        self.declaration_epoch = declaration_epoch
         self.dep_results: list[DepResult] = []
         self.passed = False
         self.gate_after: Optional[GateStatus] = None
         # 轮次结束时该 UID 是否仍为当前 UID；旧轮结果不得改写当前条件
         self.applied = False
+        # 生效清单在轮次期间是否被改过；改过则结果只归档、不回写 gate
+        self.gate_applied = False
         self.note = ""
         self.finished_at: Optional[float] = None
 
@@ -137,10 +233,14 @@ class Round:
             "finished_at": self.finished_at,
             "duration_ms": round((self.finished_at - self.started_at) * 1000, 3)
             if self.finished_at else None,
+            "declaration_epoch": self.declaration_epoch,
+            "dep_snapshot": self.dep_snapshot,
+            "declaration_signature": self.declaration_signature,
             "dep_results": [r.to_dict() for r in self.dep_results],
             "passed": self.passed,
             "gate_after": self.gate_after.value if self.gate_after else None,
             "applied": self.applied,
+            "gate_applied": self.gate_applied,
             "note": self.note,
         }
 
@@ -223,6 +323,14 @@ class PodRegisterRequest(BaseModel):
     container_ready: bool = False
     uid: Optional[str] = Field(None, description="可选，外部指定 UID")
 
+    @model_validator(mode="after")
+    def _unique_dep_names(self):
+        names = [d.name for d in self.dependencies]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise ValueError(f"依赖名重复：{', '.join(dupes)}")
+        return self
+
 
 class ContainerReadyRequest(BaseModel):
     ready: bool
@@ -235,3 +343,26 @@ class DepMockConfigRequest(BaseModel):
 
 class ProbeRequest(BaseModel):
     pass
+
+
+# --------------------------------------------------------------------------- #
+# 多管理器依赖声明
+# --------------------------------------------------------------------------- #
+class DeclarationSubmitRequest(BaseModel):
+    manager: str = Field(..., min_length=1,
+                         description="提交方管理器名（如 platform / application）")
+    uid: str = Field(..., min_length=1,
+                     description="该提交对应的 Pod 当前 UID；过期 UID 会被拒绝")
+    dependencies: list[DepSpec] = Field(
+        default_factory=list,
+        description="该管理器的完整清单（全量替换；同份清单内依赖名必须唯一）",
+    )
+
+    def unique_dependencies(self) -> dict[str, DepSpec] | None:
+        """清单内重名时返回 None（由路由转成 422）。"""
+        by_name: dict[str, DepSpec] = {}
+        for dep in self.dependencies:
+            if dep.name in by_name:
+                return None
+            by_name[dep.name] = dep
+        return by_name

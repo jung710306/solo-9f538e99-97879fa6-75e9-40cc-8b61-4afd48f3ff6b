@@ -19,6 +19,7 @@ from .engine import ProbeEngine
 from .models import (
     BusinessRecord,
     ContainerReadyRequest,
+    DeclarationSubmitRequest,
     DepMockConfigRequest,
     DepResult,
     DepState,
@@ -26,7 +27,7 @@ from .models import (
     Pod,
     PodRegisterRequest,
 )
-from .store import store
+from .store import DeclarationConflict, reconcile_declarations, store
 
 BASE_URL = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8000")
 MAX_PROBE_CONCURRENCY = int(os.environ.get("MAX_PROBE_CONCURRENCY", "2"))
@@ -124,6 +125,11 @@ async def replace_pod(name: str, body: PodRegisterRequest | None = None):
     old = store.get_pod(name)
     if old is None:
         raise HTTPException(status_code=404, detail=f"Pod {name} 不存在")
+    # 省略/留空 dependencies 时沿用当前生效清单；依赖增删走 /declarations
+    if body is not None and body.dependencies:
+        deps = body.dependencies
+    else:
+        deps = old.effective_deps()
     archived = {
         "uid": old.uid,
         "registered_at": old.registered_at,
@@ -132,7 +138,6 @@ async def replace_pod(name: str, body: PodRegisterRequest | None = None):
         "last_round_id": old.current_round_id,
         "replaced_at": time.time(),
     }
-    deps = body.dependencies if body and body.dependencies else old.dependencies
     timeout = body.timeout_seconds if body else old.timeout_seconds
     container_ready = body.container_ready if body else False
     new_pod = Pod(name=name, dependencies=deps, timeout_seconds=timeout,
@@ -150,13 +155,83 @@ async def replace_pod(name: str, body: PodRegisterRequest | None = None):
 
 
 # --------------------------------------------------------------------------- #
+# 多管理器依赖声明
+# --------------------------------------------------------------------------- #
+@app.post("/pods/{name}/declarations", tags=["依赖声明"],
+          summary="提交某管理器的完整依赖清单（按 Pod 名称 + 当前 UID）",
+          responses={
+              200: {"description": "已合并；返回生效依赖与各自归属"},
+              404: {"description": "Pod 不存在"},
+              409: {"description": "UID 过期(STALE_UID) 或同名依赖配置冲突"
+                                    "(DEPENDENCY_CONFLICT，整份拒绝、原状不变)"},
+              422: {"description": "同一份声明内依赖名重复"},
+          })
+async def submit_declaration(name: str, body: DeclarationSubmitRequest):
+    """平台组 / 应用组各自声明同一 Pod 的探测依赖。
+
+    - 只处理依赖清单无重名的 Pod；同份清单内依赖名也必须唯一；
+    - 依赖按名称合并，登记时的既有依赖归 manual 管理器；
+    - 同名同配置可共同管理；同名不同配置整份拒绝，原配置和归属不变；
+    - 生效配置变化 -> gate 立即 PENDING（不等待在途探测）；
+    - 只改归属 -> gate 与在途轮次仍然有效。
+    """
+    pod = store.get_pod(name)
+    if pod is None:
+        raise HTTPException(status_code=404, detail=f"Pod {name} 不存在")
+    incoming = body.unique_dependencies()
+    if incoming is None:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "DUPLICATE_DEPENDENCY",
+                    "message": "同一份声明内依赖名必须唯一"},
+        )
+
+    with store.lock:
+        if body.uid != pod.uid:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "STALE_UID",
+                        "message": f"提交的 UID 不是当前 UID（当前 {pod.uid}）",
+                        "submitted_uid": body.uid, "current_uid": pod.uid},
+            )
+        try:
+            result = reconcile_declarations(pod, body.manager, incoming)
+        except DeclarationConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "DEPENDENCY_CONFLICT",
+                        "message": "同名依赖与现有管理器配置不一致，整份提交已拒绝",
+                        "manager": body.manager,
+                        "conflicts": exc.conflicts,
+                        "unchanged_effective": [e.to_dict()
+                                                for e in pod.effective()]},
+            )
+        return {
+            "pod": pod.name,
+            "uid": pod.uid,
+            "manager": body.manager,
+            "gate": pod.gate.value,
+            "gate_reset": result["gate_reset"],
+            "signature_changed": result["signature_changed"],
+            "effective": result["effective"],
+        }
+
+
+# --------------------------------------------------------------------------- #
 # 探测：每轮独立档案 + UID 生效校验
 # --------------------------------------------------------------------------- #
 async def _run_round(pod: Pod) -> dict:
-    rnd = store.new_round(pod)
+    # 冻结本轮生效清单与配置签名/epoch：之后任何变更都不改写这轮档案
+    deps = pod.effective_deps()
+    snapshot = pod.effective_snapshot()
+    signature = pod.effective_signature()
+    start_epoch = pod.declaration_epoch
+    rnd = store.new_round(pod, dep_snapshot=snapshot,
+                          declaration_signature=signature,
+                          declaration_epoch=start_epoch)
     # 各依赖分别计时，并发探测；Pod 级时限作为每个依赖的默认等待时限
     tasks = []
-    for dep in pod.dependencies:
+    for dep in deps:
         timeout = dep.timeout_seconds or pod.timeout_seconds
         tasks.append(engine.probe_dep(
             pod_name=pod.name, pod_uid=pod.uid, round_id=rnd.id,
@@ -167,7 +242,7 @@ async def _run_round(pod: Pod) -> dict:
     rnd.dep_results = results
 
     # 状态码必须与依赖预置期望一致才算通过
-    for dep, res in zip(pod.dependencies, results):
+    for dep, res in zip(deps, results):
         if res.state == DepState.OK and res.http_status != dep.expect_status:
             res.state = DepState.UNEXPECTED_STATUS
             res.detail = (f"期望状态码 {dep.expect_status}，"
@@ -183,15 +258,26 @@ async def _run_round(pod: Pod) -> dict:
         and current.uid == pod.uid
         and current.current_round_id == rnd.id
     )
-    if still_current:
+    # 轮次期间生效清单/配置变过（epoch 前进，含改回原清单）-> 不得回写 gate
+    snapshot_unchanged = (
+        current is not None
+        and current.declaration_epoch == start_epoch
+    )
+    if still_current and snapshot_unchanged:
         current.gate = GateStatus.OPEN if passed else GateStatus.CLOSED
         current.updated_at = time.time()
         rnd.gate_after = current.gate
         rnd.applied = True
+        rnd.gate_applied = True
     else:
         rnd.applied = False
-        rnd.note = ("轮次结束时 Pod 已被同名替换（UID/轮次不匹配），"
-                    "结果仅归档，不改写当前 gate 条件")
+        rnd.gate_applied = False
+        if still_current and not snapshot_unchanged:
+            rnd.note = ("探测期间生效依赖清单或配置发生变化，"
+                        "本轮结果仅按启动时快照归档，不改写当前 gate")
+        else:
+            rnd.note = ("轮次结束时 Pod 已被同名替换（UID/轮次不匹配），"
+                        "结果仅归档，不改写当前 gate 条件")
         live = store.get_pod(pod.name)
         rnd.gate_after = live.gate if live else None
 
